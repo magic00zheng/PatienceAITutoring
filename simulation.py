@@ -1,212 +1,208 @@
 import json
-import os
 import time
 from datetime import datetime
+from pathlib import Path
 
-from colorama import init, Fore, Style
+from colorama import init
 
 import config
 from teacher_agent import TeacherAgent
 from student_agent import StudentSimulator
+from utils import print_system
 
-# 初始化控制台颜色
+
 init(autoreset=True)
 
 
-def _ensure_log_dir():
-    os.makedirs(config.LOG_DIR, exist_ok=True)
+def run_simulation(student_type: str | None = None) -> dict:
+    problem = config.PROBLEM
 
+    teacher = TeacherAgent(problem=problem)
+    student = StudentSimulator(student_type=student_type)
 
-def _make_log_path():
-    _ensure_log_dir()
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"conversation_{ts}.json"
-    return os.path.join(config.LOG_DIR, filename)
-
-
-def _save_conversation(turns, end_reason, teacher: TeacherAgent, log_path: str):
-    data = {
+    log = {
         "meta": {
-            "problem": config.CURRENT_PROBLEM,
-            "student_profile": "High-Will Struggler",
-            "llm_backend": config.CURRENT_LLM,
-            "model_name": config.MODEL_NAME,
-            "start_time": datetime.now().isoformat(),
+            "problem": problem,
+            "student_profile": student.student_type,
+            "llm_backend": config.LLM_PROVIDER,
+            "model_name": config.LLM_PRESETS[config.LLM_PROVIDER]["model"],
+            "start_time": datetime.now().isoformat()
         },
-        "turns": turns,
-        "end": {
-            "reason": end_reason,
-            "total_turns": len(turns),
-            "final_patience": teacher.get_patience_state(),
-        },
-        # 如需更详细的轨迹可以解开这一行（会稍微大一点）
-        # "teacher_memory": teacher.export_memory(),
+        "turns": []
     }
 
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    pending_exit_ticket = False
+    exit_ticket_text = None
+    exit_ticket_tries = 0
+    end_reason = None
 
-    print(
-        f"{Fore.GREEN}[System] 对话日志已保存到: {log_path}{Style.RESET_ALL}"
-    )
+    teacher_last = ""  # 开场：学生先说
+    for turn_id in range(config.SIM_PARAMS["max_turns"]):
+        # -------------------------
+        # Student turn
+        # -------------------------
+        s_out = student.respond(teacher_last, problem=problem)
+        s_text = s_out["utterance"]
+        s_debug = s_out.get("debug")
+
+        # -------------------------
+        # 若处于闭环阶段：判定 Exit Ticket
+        # -------------------------
+        if pending_exit_ticket and exit_ticket_text:
+            exit_ticket_tries += 1
+            judge = teacher.judge_mastery(exit_ticket_text, s_text)
+            mastered = bool(judge.get("mastered", False))
+
+            if mastered:
+                closure = teacher.generate_closure()
+                t_pack = {
+                    "utterance": closure,
+                    "patience_state": {
+                        "current_value": teacher.patience.current_value,
+                        "current_phase": teacher.patience.current_phase,
+                        "history_curve": teacher.patience.history_curve,
+                    }
+                }
+                log["turns"].append({
+                    "turn_id": turn_id,
+                    "student": {"utterance": s_text, "debug": s_debug},
+                    "teacher": t_pack,
+                    "closure_loop": {
+                        "phase": "closure",
+                        "exit_ticket": exit_ticket_text,
+                        "judge": judge
+                    }
+                })
+                end_reason = "teacher_acknowledged_closure"
+                break
+
+            if exit_ticket_tries >= config.EXIT_TICKET_MAX_TRIES:
+                soft_close = (
+                    "我看到你这里还有一点点混淆：'half as many' 不是“在原来基础上再加一半”。\n"
+                    "我们先把这个点记住：'一半那么多' = 原数量 ÷ 2。\n"
+                    "今天先到这里，下次我们再用两道很短的小题巩固一下。"
+                )
+                t_pack = {
+                    "utterance": soft_close,
+                    "patience_state": {
+                        "current_value": teacher.patience.current_value,
+                        "current_phase": teacher.patience.current_phase,
+                        "history_curve": teacher.patience.history_curve,
+                    }
+                }
+                log["turns"].append({
+                    "turn_id": turn_id,
+                    "student": {"utterance": s_text, "debug": s_debug},
+                    "teacher": t_pack,
+                    "closure_loop": {
+                        "phase": "soft_close_failed_exit_ticket",
+                        "exit_ticket": exit_ticket_text,
+                        "judge": judge
+                    }
+                })
+                end_reason = "exit_ticket_failed_soft_close"
+                break
+
+            teacher_last = (
+                "差一点点！你再想想：'half as many' 是“直接变成一半”，不是“增加一半”。\n"
+                "再回答一遍刚才那道小题就行。"
+            )
+            log["turns"].append({
+                "turn_id": turn_id,
+                "student": {"utterance": s_text, "debug": s_debug},
+                "teacher": {
+                    "utterance": teacher_last,
+                    "patience_state": {
+                        "current_value": teacher.patience.current_value,
+                        "current_phase": teacher.patience.current_phase,
+                        "history_curve": teacher.patience.history_curve,
+                    }
+                },
+                "closure_loop": {
+                    "phase": "retry",
+                    "exit_ticket": exit_ticket_text,
+                    "judge": judge
+                }
+            })
+            continue
+
+        # -------------------------
+        # Teacher turn（正常教学）
+        # -------------------------
+        t_out = teacher.run_turn(s_text, student_debug=s_debug)
+        teacher_last = t_out["utterance"]
+
+        log["turns"].append({
+            "turn_id": turn_id,
+            "student": {"utterance": s_text, "debug": s_debug},
+            "teacher": {
+                "utterance": teacher_last,
+                "patience_state": t_out["patience_state"],
+                "action_style": t_out.get("action_style")
+            }
+        })
+
+        # -------------------------
+        # 学生提出结束意图：闭环接管
+        # -------------------------
+        student_wants_end = False
+        try:
+            student_wants_end = (s_debug or {}).get("control", {}).get("should_continue") is False
+        except Exception:
+            student_wants_end = False
+
+        if config.ENABLE_EXIT_TICKET and student_wants_end and not pending_exit_ticket:
+            pending_exit_ticket = True
+            exit_ticket_text = teacher.generate_exit_ticket()
+            exit_ticket_tries = 0
+
+            teacher_last = exit_ticket_text
+            log["turns"].append({
+                "turn_id": turn_id + 0.5,
+                "student": {"utterance": "(student_end_intent)", "debug": {"control": {"should_continue": False}}},
+                "teacher": {
+                    "utterance": teacher_last,
+                    "patience_state": {
+                        "current_value": teacher.patience.current_value,
+                        "current_phase": teacher.patience.current_phase,
+                        "history_curve": teacher.patience.history_curve,
+                    },
+                    "action_style": "Exit_Ticket"
+                },
+                "closure_loop": {"phase": "exit_ticket_issued", "exit_ticket": exit_ticket_text}
+            })
+
+        # 耐心过低：软结束（你后续也可以改成“耐心触发的收尾 prompt”）
+        if teacher.patience.current_value <= config.SIM_PARAMS["patience_stop_threshold"]:
+            end_reason = "patience_exhausted_soft_close"
+            break
+
+        if config.SIM_PARAMS["sleep_sec"] > 0:
+            time.sleep(config.SIM_PARAMS["sleep_sec"])
+
+    log["end"] = {
+        "reason": end_reason or "max_turns",
+        "total_turns": len([t for t in log["turns"] if isinstance(t.get("turn_id"), int)]),
+        "final_patience": {
+            "current_value": teacher.patience.current_value,
+            "current_phase": teacher.patience.current_phase,
+            "history_curve": teacher.patience.history_curve,
+        },
+        "end_time": datetime.now().isoformat(),
+    }
+    return log
 
 
 def main():
-    print(
-        f"{Fore.WHITE}{Style.BRIGHT}============================================================{Style.RESET_ALL}"
-    )
-    print(
-        f"{Fore.WHITE}{Style.BRIGHT} 🚀 启动全自动仿真: High-Will Struggler vs. Teacher v9.2 {Style.RESET_ALL}"
-    )
-    print(
-        f"{Fore.WHITE}{Style.BRIGHT}============================================================{Style.RESET_ALL}"
-    )
+    print_system("Starting simulation (v9.3) ...", "cyan")
+    student_type = config.DEFAULT_STUDENT_TYPE
+    result = run_simulation(student_type=student_type)
 
-    # 1. 检查 API Key
-    if (not config.API_KEY) or ("YourOpenAIKey" in str(config.API_KEY)):
-        print(
-            f"{Fore.RED}[System Error] 请先在 config.py 中为当前 LLM ({config.CURRENT_LLM}) 填入有效的 API Key！{Style.RESET_ALL}"
-        )
-        return
-
-    # 2. 实例化智能体
-    print(f"{Fore.CYAN}[System] 初始化智能体...{Style.RESET_ALL}")
-    teacher = TeacherAgent(config.CURRENT_PROBLEM["id"], config.CURRENT_PROBLEM)
-    student = StudentSimulator(config.CURRENT_PROBLEM["content"])
-
-    # JSON 日志结构
-    conversation_turns = []
-    log_path = _make_log_path()
-    end_reason = "unknown"
-
-    # 3. Turn 0: 构造初始误解 (The Trigger)
-    initial_input = (
-        "老师，这道题我已经把步骤列出来了。四月卖了 48 个。五月说是 'half as many'，"
-        "我觉得这意味着比四月多一半，因为 'as many' 是增长的意思。所以五月是 48 + 24 = 72。"
-        "总共就是 48 + 72 = 120。我的逻辑很通顺啊，哪里不对吗？"
-    )
-
-    print(f"\n{Fore.BLUE}[Student (Start)]: {initial_input}{Style.RESET_ALL}")
-
-    teacher_reply = teacher.run_turn(initial_input)
-    print(f"{Fore.MAGENTA}[Teacher]: {teacher_reply}{Style.RESET_ALL}")
-
-    # 把 Turn 0 也记录下来
-    conversation_turns.append(
-        {
-            "turn_id": 0,
-            "student": {
-                "utterance": initial_input,
-                "debug": None,
-            },
-            "teacher": {
-                "utterance": teacher_reply,
-                "patience_state": teacher.get_patience_state(),
-            },
-        }
-    )
-
-    turn = 1
-
-    # 4. 自动交互循环
-    try:
-        while True:
-            print(
-                f"\n{Fore.WHITE}------------------------------------------------------------{Style.RESET_ALL}"
-            )
-            print(f"{Fore.CYAN} [Simulating Turn {turn}] {Style.RESET_ALL}")
-
-            # ==========================
-            # 学生回合
-            # ==========================
-            debug_info, student_reply = student.reply(teacher_reply)
-
-            # 打印学生内心戏 (Debug Info)
-            perception = debug_info.get("perception_of_teacher", {})
-            state = debug_info.get("state_update", {})
-            control = debug_info.get("control", {})
-            should_continue = bool(control.get("should_continue", True))
-
-            print(
-                f"{Fore.BLUE}[Student Inner Thought]: "
-                f"perception={perception} | state={state} | control={control}{Style.RESET_ALL}"
-            )
-
-            # 打印学生回复
-            print(f"{Fore.BLUE}[Student]: {student_reply}{Style.RESET_ALL}")
-
-            # ==========================
-            # 老师回合
-            # ==========================
-            teacher_reply = teacher.run_turn(student_reply)
-            print(f"{Fore.MAGENTA}[Teacher]: {teacher_reply}{Style.RESET_ALL}")
-
-            # 记录这一轮的完整信息
-            patience_state = teacher.get_patience_state()
-            conversation_turns.append(
-                {
-                    "turn_id": turn,
-                    "student": {
-                        "utterance": student_reply,
-                        "debug": debug_info,
-                    },
-                    "teacher": {
-                        "utterance": teacher_reply,
-                        "patience_state": patience_state,
-                    },
-                }
-            )
-
-            # ==========================
-            # 结束条件判断
-            # ==========================
-            # 1) 学生主动表示可以结束（control.should_continue = false）
-            if not should_continue:
-                end_reason = "student_control_end"
-                print(
-                    f"{Fore.YELLOW}[System] 学生在本轮内心判断：可以先结束提问，仿真收尾。{Style.RESET_ALL}"
-                )
-                break
-
-            # 2) 教师耐心耗尽
-            if (
-                patience_state.get("current_value", 0.0)
-                <= config.PATIENCE_STOP_THRESHOLD
-            ):
-                end_reason = "patience_exhausted"
-                print(
-                    f"{Fore.YELLOW}[System] 教师耐心值过低 (<= {config.PATIENCE_STOP_THRESHOLD})，自动结束仿真。{Style.RESET_ALL}"
-                )
-                break
-
-            # 3) 超过最大轮数
-            if turn >= config.MAX_TURNS:
-                end_reason = "max_turns_reached"
-                print(
-                    f"{Fore.YELLOW}[System] 已达到最大轮数 {config.MAX_TURNS}，自动结束仿真。{Style.RESET_ALL}"
-                )
-                break
-
-            turn += 1
-
-            # 防止 API 请求过快触发 Rate Limit
-            print(f"{Fore.WHITE}[System] Sleeping 2s...{Style.RESET_ALL}")
-            time.sleep(2)
-
-        # while 循环正常结束
-        if end_reason == "unknown":
-            end_reason = "normal_end"
-
-    except KeyboardInterrupt:
-        end_reason = "keyboard_interrupt"
-        print(f"\n{Fore.RED}[System] 仿真由用户手动停止。{Style.RESET_ALL}")
-
-    except Exception as e:
-        end_reason = f"exception: {e}"
-        print(f"\n{Fore.RED}[System] 发生意外错误: {e}{Style.RESET_ALL}")
-
-    finally:
-        _save_conversation(conversation_turns, end_reason, teacher, log_path)
+    out_dir = Path("outputs")
+    out_dir.mkdir(exist_ok=True)
+    fname = out_dir / f"conversation_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    fname.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print_system(f"Saved log to {fname.as_posix()}", "green")
 
 
 if __name__ == "__main__":

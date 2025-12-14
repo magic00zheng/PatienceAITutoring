@@ -1,61 +1,87 @@
 import json
-import re
+from typing import Any, Dict, List, Optional
 
 import config
-from utils import call_llm
+from utils import call_llm, extract_json_block, safe_json_loads, summarize_history
 
 
 class StudentSimulator:
-    def __init__(self, problem_content: str):
-        """
-        初始化学生模拟器
-        :param problem_content: 题目内容 (如 GSM8K Q1)
-        """
-        self.problem_content = problem_content
+    """
+    Student Agent：支持三种类型（High-Will Struggler / Surface Gamer / Anxious Avoider）
+    输出：
+      - utterance: 学生自然语言
+      - debug: 结构化 JSON（含 control.should_continue）
+    """
 
-    def reply(self, teacher_input: str):
-        """
-        核心交互函数：接收老师的话 -> 心理推演 -> 生成回复
-        :param teacher_input: 老师上一轮的回复
-        :return: (debug_json, response_text) 元组
-        """
+    def __init__(self, student_type: Optional[str] = None):
+        self.student_type = student_type or config.DEFAULT_STUDENT_TYPE
+        if self.student_type not in config.STUDENT_PROFILES:
+            raise ValueError(f"Unknown student_type={self.student_type}. "
+                             f"Choose from {list(config.STUDENT_PROFILES.keys())}")
 
-        # 1. 动态构建 User Prompt
-        user_prompt = f"""
-Current Problem Context: {self.problem_content}
-Teacher said: "{teacher_input}"
+        self.system_prompt = config.STUDENT_PROFILES[self.student_type]
+        self.history: List[Dict[str, str]] = []
 
-Task:
-1. 先根据你在 System Prompt 中的“高意愿受挫者”画像和 Dynamic Reaction Engine，
-   更新自己的认知/情绪/误解状态，并输出 Debug JSON（放在 ```json ... ``` 代码块中）。
-2. 然后给出你会对老师说的中文自然语言回复。
-"""
+    def _post_constraints(self, debug: Dict[str, Any], utterance: str) -> Dict[str, Any]:
+        debug.setdefault("student_type", self.student_type)
+        debug.setdefault("bars_features", {})
+        bf = debug["bars_features"]
 
-        # 2. 调用 LLM（学生端 System Prompt）
-        response_text = call_llm(
-            config.STUDENT_SYSTEM_PROMPT, user_prompt, json_mode=False
+        if self.student_type == "High-Will Struggler":
+            bf["has_symbol"] = True
+            bf["explicit_step"] = True
+            bf["specific_question"] = True
+            if len(utterance.strip()) < 30:
+                utterance = utterance.strip() + "（我还想再把我的推理过程说清楚一点。）"
+        else:
+            bf["has_symbol"] = False
+            bf["explicit_step"] = False
+            bf["specific_question"] = False
+
+        debug.setdefault("control", {"should_continue": True, "reason": "default"})
+        ctrl = debug["control"]
+        if "should_continue" not in ctrl:
+            ctrl["should_continue"] = True
+        if "reason" not in ctrl:
+            ctrl["reason"] = "default"
+
+        if self.student_type == "Anxious Avoider":
+            emo_words = ["对不起", "我很笨", "好难", "我有点晕", "我不确定"]
+            if not any(w in utterance for w in emo_words):
+                utterance = "对不起老师，我有点晕，" + utterance
+
+        if self.student_type == "Surface Gamer":
+            if len(utterance) > 60:
+                utterance = utterance[:60].rstrip() + "…"
+
+        return {"debug": debug, "utterance": utterance}
+
+    def respond(self, teacher_utterance: str, problem: Dict[str, Any]) -> Dict[str, Any]:
+        history_summary = summarize_history(self.history, limit=6)
+        user_prompt = (
+            f"【题目】{problem['content']}\n\n"
+            f"【最近对话摘要】\n{history_summary}\n\n"
+            f"【老师最新话语】{teacher_utterance}\n\n"
+            "请严格按你的输出协议：先输出 Debug JSON，再换行输出学生回复。"
         )
 
-        # 3. 解析结果：分离 Debug JSON 和自然语言正文
-        debug_json = {}
-        content = response_text or ""
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
 
-        # 优先寻找 ```json ... ``` 代码块
-        match = re.search(r"```json(.*?)```", response_text, re.DOTALL)
-        if match:
-            json_str = match.group(1).strip()
-            try:
-                debug_json = json.loads(json_str)
-                # 从总回复中移除 JSON 部分，剩下的是给老师看的自然语言
-                content = response_text.replace(match.group(0), "").strip()
-            except json.JSONDecodeError:
-                # 如果 JSON 坏了，就退化为“全文都是自然语言”，debug_json 保持空
-                pass
+        raw = call_llm(messages)
 
-        # 把 control 字段做个兜底（避免 KeyError）
-        control = debug_json.get("control", {})
-        if "should_continue" not in control:
-            control["should_continue"] = True
-        debug_json["control"] = control
+        json_block = extract_json_block(raw) or "{}"
+        debug = safe_json_loads(json_block, default={})
 
-        return debug_json, content
+        utterance = raw
+        if json_block in raw:
+            utterance = raw.replace(json_block, "").strip()
+
+        if teacher_utterance:
+            self.history.append({"role": "assistant", "content": teacher_utterance})
+        self.history.append({"role": "user", "content": utterance})
+
+        fixed = self._post_constraints(debug, utterance)
+        return {"utterance": fixed["utterance"], "debug": fixed["debug"]}
